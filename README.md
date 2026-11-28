@@ -40,10 +40,10 @@ git clone https://github.com/ceaksan/daily-code-review.git
 cd daily-code-review
 
 # Create your config
-cp lib/config.example.py lib/config.py
+cp dnm_audit/config.example.py dnm_audit/config.py
 
 # Edit config: set your project paths, LLM CLI paths, output directory
-$EDITOR lib/config.py
+$EDITOR dnm_audit/config.py
 
 # Make executable
 chmod +x dnm-audit
@@ -54,7 +54,7 @@ ln -sf $(pwd)/dnm-audit ~/bin/dnm-audit
 
 ### Config
 
-Edit `lib/config.py` to add your repos:
+Edit `dnm_audit/config.py` to add your repos:
 
 ```python
 REPOS = [
@@ -76,6 +76,23 @@ Each repo needs:
 - **languages**: which static tools to run
 - **source_dirs**: directories to scan
 - **ignore_dirs**: directories to skip
+
+### Ollama review configuration
+
+Set `OLLAMA_BASE_URL` and `OLLAMA_MODEL` in `dnm_audit/config.py`, or override them
+with environment variables. The template defaults to `http://localhost:11434`
+and `gemma4:e4b`. For a remote Ollama installation, use its reachable URL.
+
+`OLLAMA_THINK = False` disables thinking. `OLLAMA_FALLBACK_MODEL = "gemma4:e4b"`
+enables one fallback attempt after a failed or empty primary response. Set it to
+an empty string to disable fallback; an identical primary and fallback also makes
+only one attempt. Each request retains the 4096-token output cap and uses the sum
+of `OLLAMA_TIMEOUT_CONNECT` and `OLLAMA_TIMEOUT_READ` as its urllib timeout.
+
+Findings retain `source: "gemma"` for historical statistics and include the
+answering model in `model`. Warning logs identify failures and the model that
+answered, including with `--quiet`. The Markdown renderer still displays the source
+label; it does not yet display the model field.
 
 ## Usage
 

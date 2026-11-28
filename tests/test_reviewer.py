@@ -1,8 +1,15 @@
 """Tests for lib/reviewer.py"""
 
+import io
 import json
+import runpy
+import urllib.error
 from pathlib import Path
+from unittest.mock import patch
 
+import pytest
+
+from dnm_audit import reviewer
 from dnm_audit.reviewer import (
     LLMChoice,
     build_prompt,
@@ -208,3 +215,177 @@ class TestParseOpusVerdict:
         raw = "This is not JSON"
         v = parse_opus_verdict(raw)
         assert v["verdict"] == "error"
+
+
+class TestOllamaFallback:
+    @pytest.fixture(autouse=True)
+    def configure(self, monkeypatch):
+        monkeypatch.setattr(reviewer, "OLLAMA_MODEL", "inkling-2-mini:26b-a5b-nvfp4")
+        monkeypatch.setattr(reviewer, "OLLAMA_BASE_URL", "http://ollama.test:11434")
+        monkeypatch.setattr(
+            reviewer, "OLLAMA_FALLBACK_MODEL", "gemma4:e4b", raising=False
+        )
+        monkeypatch.setattr(reviewer, "OLLAMA_THINK", False, raising=False)
+
+    def response(self, text):
+        return io.BytesIO(json.dumps({"response": text}).encode())
+
+    def review(self, tmp_path):
+        (tmp_path / "app.py").write_text("print('hello')")
+        return reviewer.review_batch(
+            {"path": tmp_path, "gemma_enabled": True},
+            [{"path": "app.py"}],
+            "complexity",
+            LLMChoice("gemma"),
+            quiet=True,
+        )
+
+    def test_primary_success_payload(self):
+        with patch("urllib.request.urlopen", return_value=self.response("[]")) as send:
+            raw, elapsed = reviewer.call_ollama("review this", quiet=True)
+        assert raw == "[]"
+        assert elapsed >= 0
+        assert send.call_count == 1
+        payload = json.loads(send.call_args.args[0].data)
+        assert payload["model"] == "inkling-2-mini:26b-a5b-nvfp4"
+        assert payload.get("think") is False
+        assert payload["options"]["num_predict"] == 4096
+        assert (
+            send.call_args.args[0].full_url == "http://ollama.test:11434/api/generate"
+        )
+        assert send.call_args.kwargs["timeout"] == (
+            reviewer.OLLAMA_TIMEOUT_CONNECT + reviewer.OLLAMA_TIMEOUT_READ
+        )
+
+    def test_review_batch_timeout_uses_fallback(self, tmp_path, caplog):
+        finding = {"file": "app.py", "title": "Example", "severity": "info"}
+        with patch(
+            "urllib.request.urlopen",
+            side_effect=[
+                TimeoutError("primary timed out"),
+                self.response(json.dumps([finding])),
+            ],
+        ) as send:
+            findings = self.review(tmp_path)
+        assert len(findings) == 1
+        assert findings[0]["title"] == "Example"
+        assert findings[0]["source"] == "gemma"
+        assert findings[0].get("model") == "gemma4:e4b"
+        assert send.call_count == 2
+        payloads = [json.loads(call.args[0].data) for call in send.call_args_list]
+        assert [p["model"] for p in payloads] == [
+            "inkling-2-mini:26b-a5b-nvfp4",
+            "gemma4:e4b",
+        ]
+        assert all(p["think"] is False for p in payloads)
+        assert all(p["options"]["num_predict"] == 4096 for p in payloads)
+        assert payloads[0]["prompt"] == payloads[1]["prompt"]
+        assert "inkling-2-mini:26b-a5b-nvfp4 failed" in caplog.text
+        assert "primary timed out" in caplog.text
+        assert "gemma4:e4b answered" in caplog.text
+
+    @pytest.mark.parametrize("empty", ["", "   ", None])
+    def test_empty_response_uses_fallback(self, empty):
+        with patch(
+            "urllib.request.urlopen",
+            side_effect=[self.response(empty), self.response("[]")],
+        ) as send:
+            raw, _ = reviewer.call_ollama("review")
+        assert raw == "[]"
+        assert send.call_count == 2
+
+    @pytest.mark.parametrize(
+        "error", [urllib.error.URLError("offline"), ValueError("bad JSON")]
+    )
+    def test_exception_uses_fallback(self, error):
+        with patch(
+            "urllib.request.urlopen", side_effect=[error, self.response("[]")]
+        ) as send:
+            raw, _ = reviewer.call_ollama("review")
+        assert raw == "[]"
+        assert send.call_count == 2
+
+    def test_both_fail_no_findings(self, tmp_path, caplog):
+        with patch(
+            "urllib.request.urlopen", side_effect=TimeoutError("timed out")
+        ) as send:
+            assert self.review(tmp_path) == []
+        assert send.call_count == 2
+        assert "gemma4:e4b failed" in caplog.text
+
+    def test_both_fail_preserves_tuple(self):
+        with patch(
+            "urllib.request.urlopen", side_effect=TimeoutError("timed out")
+        ) as send:
+            assert reviewer.call_ollama("review") == ("", 0)
+        assert send.call_count == 2
+
+    @pytest.mark.parametrize("fallback", [None, "", "inkling-2-mini:26b-a5b-nvfp4"])
+    def test_disabled_or_same_fallback_no_retry(self, monkeypatch, fallback):
+        monkeypatch.setattr(reviewer, "OLLAMA_FALLBACK_MODEL", fallback)
+        with patch(
+            "urllib.request.urlopen", side_effect=TimeoutError("timed out")
+        ) as send:
+            assert reviewer.call_ollama("review") == ("", 0)
+        assert send.call_count == 1
+
+    def test_primary_model_reaches_findings(self, tmp_path):
+        with patch(
+            "urllib.request.urlopen",
+            return_value=self.response('[{"file": "app.py", "model": "untrusted"}]'),
+        ):
+            findings = self.review(tmp_path)
+        assert findings[0].get("model") == "inkling-2-mini:26b-a5b-nvfp4"
+        assert findings[0]["source"] == "gemma"
+
+    def test_metadata_identifies_empty_findings_and_clears_after_failure(self):
+        metadata = {"model": "stale"}
+        with patch(
+            "urllib.request.urlopen",
+            side_effect=[TimeoutError("timed out"), self.response("[]")],
+        ):
+            assert reviewer.call_ollama("review", metadata=metadata)[0] == "[]"
+        assert metadata == {"model": "gemma4:e4b"}
+        with patch("urllib.request.urlopen", side_effect=TimeoutError("timed out")):
+            assert reviewer.call_ollama("review", metadata=metadata) == ("", 0)
+        assert metadata == {}
+
+    def test_response_parse_failure_uses_fallback(self):
+        with patch(
+            "urllib.request.urlopen",
+            side_effect=[io.BytesIO(b"not JSON"), self.response("[]")],
+        ) as send:
+            assert reviewer.call_ollama("review")[0] == "[]"
+        assert send.call_count == 2
+
+    def test_elapsed_time_includes_failed_attempt(self):
+        with (
+            patch("dnm_audit.reviewer.time.monotonic", side_effect=[10.0, 12.0]),
+            patch(
+                "urllib.request.urlopen",
+                side_effect=[TimeoutError("timed out"), self.response("[]")],
+            ),
+        ):
+            assert reviewer.call_ollama("review") == ("[]", 2000)
+
+
+class TestOllamaConfig:
+    @pytest.mark.parametrize("filename", ["config.py", "config.example.py"])
+    def test_environment_overrides(self, monkeypatch, filename):
+        monkeypatch.setenv("OLLAMA_BASE_URL", "http://ollama.test:11434")
+        monkeypatch.setenv("OLLAMA_MODEL", "test-model")
+        settings = runpy.run_path(str(Path(reviewer.__file__).parent / filename))
+        assert settings.get("OLLAMA_BASE_URL") == "http://ollama.test:11434"
+        assert settings.get("OLLAMA_MODEL") == "test-model"
+
+    def test_template_defaults(self, monkeypatch):
+        monkeypatch.delenv("OLLAMA_BASE_URL", raising=False)
+        monkeypatch.delenv("OLLAMA_MODEL", raising=False)
+        settings = runpy.run_path(
+            str(Path(reviewer.__file__).parent / "config.example.py")
+        )
+        assert settings.get("OLLAMA_BASE_URL") == "http://localhost:11434"
+        assert settings.get("OLLAMA_MODEL") == "gemma4:e4b"
+        assert settings.get("OLLAMA_FALLBACK_MODEL") == "gemma4:e4b"
+        assert settings.get("OLLAMA_THINK") is False
+        assert settings.get("OLLAMA_TIMEOUT_READ") == 120

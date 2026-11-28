@@ -6,11 +6,11 @@ import os
 import re
 import subprocess
 import time
-import urllib.error
 import urllib.request
 from collections import defaultdict
 from pathlib import Path
 
+from dnm_audit import config
 from dnm_audit.config import (
     CLAUDE_CMD,
     DEFAULT_CATEGORY_ADJUSTMENTS,
@@ -34,6 +34,8 @@ logger = logging.getLogger(__name__)
 
 LLM_TIMEOUT = 300
 DEFAULT_GROUP_DEPTH = 2
+OLLAMA_FALLBACK_MODEL = getattr(config, "OLLAMA_FALLBACK_MODEL", "gemma4:e4b")
+OLLAMA_THINK = getattr(config, "OLLAMA_THINK", False)
 
 
 class LLMChoice:
@@ -173,39 +175,50 @@ def check_ollama_health() -> bool:
         return False
 
 
-def call_ollama(prompt: str, quiet: bool = False) -> tuple[str, int]:
-    """Call Gemma via Ollama HTTP API.
+def call_ollama(
+    prompt: str, quiet: bool = False, *, metadata: dict | None = None
+) -> tuple[str, int]:
+    """Call Ollama with at most one attempt per configured model.
 
-    Returns (response_text, response_time_ms). Returns ('', 0) on failure.
+    Returns (response_text, total_elapsed_ms), or ('', 0) on failure.
+    If supplied, metadata receives the answering model, including for '[]'.
+    Warnings remain visible in quiet mode for unattended runs.
     """
+    if metadata is not None:
+        metadata.clear()
+    models = [OLLAMA_MODEL]
+    if OLLAMA_FALLBACK_MODEL and OLLAMA_FALLBACK_MODEL != OLLAMA_MODEL:
+        models.append(OLLAMA_FALLBACK_MODEL)
     url = f"{OLLAMA_BASE_URL}/api/generate"
-    payload = json.dumps(
-        {
-            "model": OLLAMA_MODEL,
-            "prompt": prompt,
-            "stream": False,
-            "options": {"temperature": 0.1, "num_predict": 4096},
-        }
-    ).encode()
-
-    req = urllib.request.Request(
-        url, data=payload, headers={"Content-Type": "application/json"}
-    )
     start = time.monotonic()
-    try:
-        timeout = OLLAMA_TIMEOUT_CONNECT + OLLAMA_TIMEOUT_READ
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            body = json.loads(resp.read().decode())
+    for model in models:
+        try:
+            payload = json.dumps(
+                {
+                    "model": model,
+                    "prompt": prompt,
+                    "stream": False,
+                    "think": OLLAMA_THINK,
+                    "options": {"temperature": 0.1, "num_predict": 4096},
+                }
+            ).encode()
+            req = urllib.request.Request(
+                url, data=payload, headers={"Content-Type": "application/json"}
+            )
+            timeout = OLLAMA_TIMEOUT_CONNECT + OLLAMA_TIMEOUT_READ
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                body = json.loads(resp.read().decode())
+            raw = body.get("response", "")
+            if not isinstance(raw, str) or not raw.strip():
+                raise ValueError("empty or invalid response")
             elapsed_ms = int((time.monotonic() - start) * 1000)
-            return body.get("response", ""), elapsed_ms
-    except urllib.error.URLError as e:
-        if not quiet:
-            logger.warning("Ollama unreachable: %s", e)
-        return "", 0
-    except Exception as e:
-        if not quiet:
-            logger.warning("Ollama call failed: %s", e)
-        return "", 0
+            if metadata is not None:
+                metadata["model"] = model
+            logger.warning("Ollama model %s answered in %dms", model, elapsed_ms)
+            return raw, elapsed_ms
+        except Exception as e:
+            logger.warning("Ollama model %s failed: %s: %s", model, type(e).__name__, e)
+    return "", 0
 
 
 def build_gemma_prompt(
@@ -477,11 +490,13 @@ def review_batch(
                 prompt = build_gemma_prompt(
                     full_lens, arch_doc, contents, static_summary
                 )
-                raw, response_ms = call_ollama(prompt, quiet=quiet)
+                metadata = {}
+                raw, response_ms = call_ollama(prompt, quiet=quiet, metadata=metadata)
                 if raw:
                     findings = parse_findings(raw)
                     for f in findings:
                         f["source"] = "gemma"
+                        f["model"] = metadata.get("model", OLLAMA_MODEL)
                         f.setdefault("confidence", 0.5)
                         f.setdefault("needs_escalation", False)
                     all_findings.extend(findings)

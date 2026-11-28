@@ -1,5 +1,6 @@
 """Configuration for dnm-audit. Copy this to config.py and edit."""
 
+import os
 from pathlib import Path
 
 # Base paths
@@ -11,6 +12,15 @@ PROMPTS_DIR = Path(__file__).parent.parent / "prompts"
 # LLM CLI commands (use `which claude` / `which gemini` to find paths)
 CLAUDE_CMD = "claude"
 GEMINI_CMD = "gemini"
+
+# Ollama endpoint, local or remote depending on the deployment
+OLLAMA_BASE_URL = os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434")
+OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "gemma4:e4b")
+OLLAMA_FALLBACK_MODEL = "gemma4:e4b"
+OLLAMA_THINK = False
+OLLAMA_TIMEOUT_CONNECT = 3
+OLLAMA_TIMEOUT_READ = 120
+GEMMA_MAX_CHARS_PER_BATCH = 60_000
 
 # Static tools
 RUFF_CMD = "ruff"
