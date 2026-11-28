@@ -219,7 +219,8 @@ def test_unread_files_are_not_marked(audit_case, monkeypatch):
         )
     assert not send.called
     assert db.get_file("example", "app.py")["last_llm_date"] is None
-    assert entry["failed_files"] == 1
+    assert entry["failed_files"] == 0
+    assert entry["oversized_files"] == 1
 
 
 def test_local_only_weekend_is_skipped(audit_case, monkeypatch, capsys):

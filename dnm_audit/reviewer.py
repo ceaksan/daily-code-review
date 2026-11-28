@@ -115,10 +115,16 @@ def build_prompt(
 
 
 def read_file_contents(
-    repo_path: Path, file_paths: list[str], budget: int = MAX_CHARS_PER_BATCH
+    repo_path: Path,
+    file_paths: list[str],
+    budget: int = MAX_CHARS_PER_BATCH,
+    *,
+    deferred_files: set[str] | None = None,
+    oversized_files: dict[str, int] | None = None,
 ) -> dict[str, str]:
     """Read files respecting a character budget."""
     contents: dict[str, str] = {}
+    full_budget = budget
 
     for fp in file_paths:
         full = repo_path / fp
@@ -128,8 +134,14 @@ def read_file_contents(
             text = full.read_text(errors="replace")
         except OSError:
             continue
+        if len(text) > full_budget:
+            if oversized_files is not None:
+                oversized_files[fp] = len(text)
+            continue
         if len(text) > budget:
-            break
+            if deferred_files is not None:
+                deferred_files.add(fp)
+            continue
         contents[fp] = text
         budget -= len(text)
 
@@ -455,12 +467,22 @@ def review_batch(
     db=None,
     *,
     failed_files: set[str] | None = None,
+    deferred_files: set[str] | None = None,
+    oversized_files: dict[str, int] | None = None,
 ) -> list[dict]:
     """Main entry point: review a batch of files with selected LLMs."""
     if failed_files is None:
         failed_files = set()
     else:
         failed_files.clear()
+    if deferred_files is None:
+        deferred_files = set()
+    else:
+        deferred_files.clear()
+    if oversized_files is None:
+        oversized_files = {}
+    else:
+        oversized_files.clear()
     full_lens = _load_prompts(lens)
     arch_doc = _load_architecture(repo_config)
     repo_path = Path(repo_config["path"])
@@ -498,9 +520,18 @@ def review_batch(
         # Gemma review (via Ollama)
         if llm.use_gemma and repo_config.get("gemma_enabled", False):
             contents = read_file_contents(
-                repo_path, file_paths, budget=GEMMA_MAX_CHARS_PER_BATCH
+                repo_path,
+                file_paths,
+                budget=GEMMA_MAX_CHARS_PER_BATCH,
+                deferred_files=deferred_files,
+                oversized_files=oversized_files,
             )
-            failed_files.update(set(file_paths) - contents.keys())
+            failed_files.update(
+                set(file_paths)
+                - contents.keys()
+                - deferred_files
+                - oversized_files.keys()
+            )
             if contents:
                 prompt = build_gemma_prompt(
                     full_lens, arch_doc, contents, static_summary
@@ -508,7 +539,7 @@ def review_batch(
                 metadata = {}
                 raw, response_ms = call_ollama(prompt, quiet=quiet, metadata=metadata)
                 if not raw:
-                    failed_files.update(file_paths)
+                    failed_files.update(contents)
                 if raw:
                     findings = parse_findings(raw)
                     for f in findings:

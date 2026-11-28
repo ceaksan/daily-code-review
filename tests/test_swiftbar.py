@@ -29,6 +29,10 @@ report = root / "report with spaces.md"
 report.write_text("Synthetic review\\n")
 print("  Findings: 2")
 print("  Findings: 3")
+print("  Deferred: 2")
+print("  Deferred: 3")
+print("  Oversized: 1")
+print("  Oversized: 0")
 print("  Report: " + str(report))
 print("Digest: " + str(report))
 sys.exit(int(os.environ.get("FAKE_EXIT", "0")))
@@ -142,6 +146,8 @@ def test_run_outcomes_and_notification(plugin_env, exit_code, result):
     assert (current / "last_exit").read_text().strip() == str(exit_code)
     assert (current / "last_result").read_text().strip() == result
     assert (current / "last_findings").read_text().strip() == "5"
+    assert (current / "last_deferred").read_text().strip() == "5"
+    assert (current / "last_oversized").read_text().strip() == "1"
     notification = "done" if result == "ok" else result
     assert "dnm-audit " + notification in Path(plugin_env["NOTIFY_LOG"]).read_text()
     args = json.loads((Path(plugin_env["FAKE_ROOT"]) / "calls.jsonl").read_text())
@@ -386,3 +392,51 @@ def test_env_file_does_not_execute_shell(plugin_env, tmp_path):
     assert "No owned review" in call(plugin_env, "stop").stdout
     assert not unknown_marker.exists()
     assert not allowed_marker.exists()
+
+
+@pytest.mark.parametrize("include_oversized", [False, True])
+def test_real_cli_budget_outcomes_snapshot_and_menu(
+    plugin_env, tmp_path, include_oversized
+):
+    repo = Path(plugin_env["DNM_AUDIT_REPO"])
+    sizes = {"first.py": 6, "middle.py": 5, "last.py": 2}
+    if include_oversized:
+        sizes["oversized.py"] = 11
+    for name, size in sizes.items():
+        (repo / name).write_text("x" * size)
+    runner = tmp_path / "mock-http-cli"
+    runner.write_text(
+        f"#!{sys.executable}\nimport sys\nsys.path.insert(0, {str(PLUGIN.parents[2])!r})\n"
+        "import io, os\nfrom pathlib import Path\nfrom unittest.mock import patch\n"
+        "from dnm_audit import cli, reviewer\n"
+        "repo = Path(os.environ['DNM_AUDIT_REPO'])\n"
+        f"names = {list(sizes)!r}\n"
+        "files = [{'path': name, 'hash': name, 'complexity': 5-i, 'issues': 0} for i, name in enumerate(names)]\n"
+        "def response(*args, **kwargs):\n"
+        '    result = io.BytesIO(b\'{"response": "[]", "done_reason": "stop"}\')\n'
+        "    result.status = 200\n    return result\n"
+        "with patch.multiple(cli, REPOS=[{'name': 'example repo', 'path': repo, 'gemma_enabled': True}], DB_PATH=repo/'state.db', VAULT_DIR=repo/'reports', scan_repo=lambda _: files), patch.multiple(reviewer, GEMMA_MAX_CHARS_PER_BATCH=8, MAX_FILES_PER_BATCH=5), patch('urllib.request.urlopen', side_effect=response):\n"
+        "    sys.exit(cli.main())\n"
+    )
+    runner.chmod(0o755)
+    plugin_env["DNM_AUDIT_COMMAND"] = str(runner)
+    plugin_env["DNM_AUDIT_SNAPSHOT_DIR"] = str(tmp_path / "snapshots")
+    assert call(plugin_env, "start", "--lens", "architecture").returncode == 0
+    finished(plugin_env)
+    current = state(plugin_env)
+    assert (current / "last_result").read_text().strip() == "ok"
+    assert (current / "last_exit").read_text().strip() == "0"
+    snapshot = Path((current / "last_snapshot").read_text().strip())
+    with sqlite3.connect(snapshot) as copy:
+        rows = dict(copy.execute("SELECT path, last_llm_date FROM file_health"))
+        assert rows["last.py"] is not None
+        assert rows["middle.py"] is None
+        if include_oversized:
+            assert rows["oversized.py"] is None
+    menu = call(plugin_env).stdout
+    assert "Deferred: 1\n" in menu
+    assert f"Oversized: {int(include_oversized)}\n" in menu
+    assert (current / "last_deferred").read_text().strip() == "1"
+    assert (current / "last_oversized").read_text().strip() == str(
+        int(include_oversized)
+    )

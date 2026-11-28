@@ -96,6 +96,8 @@ def run_repo_audit(
         print("  Reviewing...")
 
     failed_files: set[str] = set()
+    deferred_files: set[str] = set()
+    oversized_files: dict[str, int] = {}
     all_findings = review_batch(
         repo_config=repo_config,
         candidates=candidates,
@@ -104,9 +106,12 @@ def run_repo_audit(
         quiet=quiet,
         db=db,
         failed_files=failed_files,
+        deferred_files=deferred_files,
+        oversized_files=oversized_files,
     )
 
-    reviewed = [c for c in candidates if c["path"] not in failed_files]
+    unreviewed = failed_files | deferred_files | oversized_files.keys()
+    reviewed = [c for c in candidates if c["path"] not in unreviewed]
     for c in reviewed:
         file_findings = [
             f
@@ -123,11 +128,18 @@ def run_repo_audit(
         files_reviewed=len(reviewed),
         files_total=stats["total_files"],
     )
+    warnings = []
     if failed_files:
-        warning = (
+        warnings.append(
             f"Incomplete review: {len(failed_files)} files remain eligible for retry."
         )
-        report = f"> {warning}\n\n{report}"
+    if deferred_files:
+        warnings.append(f"{len(deferred_files)} files deferred (read budget)")
+    for path, size in sorted(oversized_files.items()):
+        warnings.append(f"Oversized: {path} ({size} chars; exceeds read budget)")
+    if warnings:
+        report = "\n".join(f"> {warning}" for warning in warnings) + f"\n\n{report}"
+    for warning in warnings:
         print(f"{name}: {warning}", file=sys.stderr)
 
     report_dir = VAULT_DIR / date_str
@@ -138,6 +150,8 @@ def run_repo_audit(
     if not quiet:
         print(f"  Report: {report_path}")
         print(f"  Findings: {len(all_findings)}")
+        print(f"  Deferred: {len(deferred_files)}")
+        print(f"  Oversized: {len(oversized_files)}")
 
     db.insert_history(name, lens, len(all_findings), len(reviewed))
 
@@ -152,6 +166,8 @@ def run_repo_audit(
         "critical": len([f for f in all_findings if f.get("severity") == "critical"]),
         "files_reviewed": len(reviewed),
         "failed_files": len(failed_files),
+        "deferred_files": len(deferred_files),
+        "oversized_files": len(oversized_files),
         "escalations": escalation_count,
         "escalations_confirmed": confirmed,
     }

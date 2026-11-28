@@ -140,10 +140,12 @@ APPLESCRIPT
 }
 
 finish() {
-    local code=$1 finished findings report result notification
+    local code=$1 finished findings deferred oversized report result notification
     trap - EXIT
     trap '' TERM INT HUP
     findings=$(awk '/^  Findings: [0-9]+$/{total += $2} END{print total+0}' "$state/last.log")
+    deferred=$(awk '/^  Deferred: [0-9]+$/{total += $2; seen=1} END{if (seen) print total+0}' "$state/last.log")
+    oversized=$(awk '/^  Oversized: [0-9]+$/{total += $2; seen=1} END{if (seen) print total+0}' "$state/last.log")
     report=$(awk '/^  Report: /{sub(/^  Report: /, ""); path=$0} /^Digest: /{sub(/^Digest: /, ""); path=$0} END{print path}' "$state/last.log")
     write_state last_review_exit "$code"
     if [ "$code" -eq 0 ] && ! snapshot; then
@@ -155,6 +157,8 @@ finish() {
     write_state last_exit "$code"
     write_state last_finish "$finished"
     write_state last_findings "$findings"
+    write_state last_deferred "$deferred"
+    write_state last_oversized "$oversized"
     write_state last_report "$report"
     write_state last_log "$state/last.log"
     write_state last_result "$result"
@@ -209,7 +213,7 @@ PY
 }
 
 menu() {
-    local elapsed started result lens name names
+    local elapsed started result lens name names deferred oversized
     if running; then
         started=$(read_state start_time)
         case "$started" in ''|*[!0-9]*) started=$(date +%s) ;; esac
@@ -242,6 +246,10 @@ menu() {
     printf '%s\n' '---'
     printf 'Last run: %s\n' "$(read_state last_finish)"
     printf 'Findings: %s\n' "$(read_state last_findings)"
+    deferred=$(read_state last_deferred)
+    oversized=$(read_state last_oversized)
+    if [ -n "$deferred" ]; then printf 'Deferred: %s\n' "$deferred"; fi
+    if [ -n "$oversized" ]; then printf 'Oversized: %s\n' "$oversized"; fi
     printf 'Exit code: %s\n' "$(read_state last_exit)"
     if [ -f "$(read_state last_report)" ]; then action 'Open last report' open-report; fi
     if [ -f "$state/last.log" ]; then action 'Open log' open-log; fi

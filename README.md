@@ -92,6 +92,13 @@ cap and uses the sum of `OLLAMA_TIMEOUT_CONNECT` and `OLLAMA_TIMEOUT_READ` as it
 urllib timeout. Files in failed local batches remain eligible for retry, reports
 identify incomplete reviews, and the command exits nonzero.
 
+Files that do not fit the remaining source budget are deferred while later files
+that fit are still included. Deferred files remain eligible and do not make the
+run fail. A file larger than the entire batch budget is reported separately by
+name and character count as oversized. It is never truncated or marked reviewed;
+it stays eligible, so it can consume a selection slot again until its size or the
+budget changes. Reports and CLI output disclose both types of omitted coverage.
+
 Use `--local-only` to force Ollama and prohibit Claude, Gemini and Opus calls,
 regardless of `--llm`. An unreachable Ollama exits with code 1 before opening the
 state database. This flag cannot be combined with `--security`. Without it, the
@@ -218,7 +225,8 @@ another start is refused until the detached run finishes. Stop terminates the
 owned process group. This lock covers plugin starts, not independent CLI runs.
 
 The title shows idle, running with elapsed time, or the last result. The menu
-includes the last finish time, findings count, exit code, report and log. A macOS
+includes the last finish time, findings count, deferred and oversized counts when
+available, exit code, report and log. A macOS
 notification reports completion or failure. Local-only exit codes are 0 for
 success, 1 for failure, 2 for invalid arguments and 3 for skipped work; Stop records
 143. State and the latest log live in
@@ -252,7 +260,8 @@ including an empty value. A missing file preserves the default behavior.
 
 With a snapshot directory configured, the plugin uses SQLite `.backup`, verifies
 the copy, then publishes `state-<UTC timestamp>-<pid>.db` and keeps the latest ten
-files matching its naming pattern. Use a dedicated folder in your chosen sync
+files matching its naming pattern. Runs with only deferred or oversized files
+are successful and still take a snapshot. Use a dedicated folder in your chosen sync
 location. It records the path in `last_snapshot`; failed or skipped reviews do
 not create snapshots. A snapshot failure makes the overall result failed and
 leaves the review's own exit code in `last_review_exit`. When the variable is
