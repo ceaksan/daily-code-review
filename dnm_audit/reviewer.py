@@ -199,6 +199,7 @@ def call_ollama(
                     "prompt": prompt,
                     "stream": False,
                     "think": OLLAMA_THINK,
+                    "format": {"type": "array", "items": {"type": "object"}},
                     "options": {"temperature": 0.1, "num_predict": 4096},
                 }
             ).encode()
@@ -211,6 +212,13 @@ def call_ollama(
             raw = body.get("response", "")
             if not isinstance(raw, str) or not raw.strip():
                 raise ValueError("empty or invalid response")
+            if body.get("done_reason") == "length":
+                raise ValueError("response exhausted the token limit")
+            findings = json.loads(raw)
+            if not isinstance(findings, list) or any(
+                not isinstance(finding, dict) for finding in findings
+            ):
+                raise ValueError("response must be a JSON array of objects")
             elapsed_ms = int((time.monotonic() - start) * 1000)
             if metadata is not None:
                 metadata["model"] = model
@@ -445,8 +453,14 @@ def review_batch(
     llm: LLMChoice,
     quiet: bool = False,
     db=None,
+    *,
+    failed_files: set[str] | None = None,
 ) -> list[dict]:
     """Main entry point: review a batch of files with selected LLMs."""
+    if failed_files is None:
+        failed_files = set()
+    else:
+        failed_files.clear()
     full_lens = _load_prompts(lens)
     arch_doc = _load_architecture(repo_config)
     repo_path = Path(repo_config["path"])
@@ -486,12 +500,15 @@ def review_batch(
             contents = read_file_contents(
                 repo_path, file_paths, budget=GEMMA_MAX_CHARS_PER_BATCH
             )
+            failed_files.update(set(file_paths) - contents.keys())
             if contents:
                 prompt = build_gemma_prompt(
                     full_lens, arch_doc, contents, static_summary
                 )
                 metadata = {}
                 raw, response_ms = call_ollama(prompt, quiet=quiet, metadata=metadata)
+                if not raw:
+                    failed_files.update(file_paths)
                 if raw:
                     findings = parse_findings(raw)
                     for f in findings:
@@ -561,6 +578,8 @@ def review_batch(
                                 gemma_f["opus_verdict"] = esc["opus_verdict"]
                                 gemma_f["opus_severity"] = esc["opus_severity"]
                                 gemma_f["opus_detail"] = esc["opus_detail"]
+        elif llm.use_gemma and not (llm.use_claude or llm.use_gemini):
+            failed_files.update(file_paths)
 
     # Attach escalation results to the return for db.py to process
     if escalation_results:

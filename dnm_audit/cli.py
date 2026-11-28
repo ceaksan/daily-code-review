@@ -13,6 +13,7 @@ Usage:
 """
 
 import argparse
+import sys
 from datetime import datetime
 
 from dnm_audit.config import REPOS, LENS_SCHEDULE, VAULT_DIR, DB_PATH
@@ -94,6 +95,7 @@ def run_repo_audit(
     if not quiet:
         print("  Reviewing...")
 
+    failed_files: set[str] = set()
     all_findings = review_batch(
         repo_config=repo_config,
         candidates=candidates,
@@ -101,9 +103,11 @@ def run_repo_audit(
         llm=llm,
         quiet=quiet,
         db=db,
+        failed_files=failed_files,
     )
 
-    for c in candidates:
+    reviewed = [c for c in candidates if c["path"] not in failed_files]
+    for c in reviewed:
         file_findings = [
             f
             for f in all_findings
@@ -116,9 +120,15 @@ def run_repo_audit(
         repo_name=name,
         lens=lens,
         findings=all_findings,
-        files_reviewed=len(candidates),
+        files_reviewed=len(reviewed),
         files_total=stats["total_files"],
     )
+    if failed_files:
+        warning = (
+            f"Incomplete review: {len(failed_files)} files remain eligible for retry."
+        )
+        report = f"> {warning}\n\n{report}"
+        print(f"{name}: {warning}", file=sys.stderr)
 
     report_dir = VAULT_DIR / date_str
     report_dir.mkdir(parents=True, exist_ok=True)
@@ -129,7 +139,7 @@ def run_repo_audit(
         print(f"  Report: {report_path}")
         print(f"  Findings: {len(all_findings)}")
 
-    db.insert_history(name, lens, len(all_findings), len(candidates))
+    db.insert_history(name, lens, len(all_findings), len(reviewed))
 
     # Track escalations
     escalations = [f for f in all_findings if f.get("_escalation")]
@@ -140,7 +150,8 @@ def run_repo_audit(
         "repo": name,
         "findings": len(all_findings),
         "critical": len([f for f in all_findings if f.get("severity") == "critical"]),
-        "files_reviewed": len(candidates),
+        "files_reviewed": len(reviewed),
+        "failed_files": len(failed_files),
         "escalations": escalation_count,
         "escalations_confirmed": confirmed,
     }
@@ -172,6 +183,11 @@ def main():
     )
     parser.add_argument("--quiet", action="store_true")
     parser.add_argument(
+        "--local-only",
+        action="store_true",
+        help="Use Ollama only; never call cloud reviewers",
+    )
+    parser.add_argument(
         "--trends",
         action="store_true",
         help="Show finding trends for last 14 runs per repo",
@@ -182,13 +198,15 @@ def main():
         help="Run manual SAST security scan (bypasses lens rotation)",
     )
     args = parser.parse_args()
+    if args.local_only and args.security:
+        parser.error("--local-only cannot run --security, which requires Claude")
 
     repos = REPOS
     if args.repo:
         repos = [r for r in repos if r["name"] == args.repo]
         if not repos:
             print(f"Unknown repo: {args.repo}")
-            return
+            return 1 if args.local_only else None
 
     if args.security:
         if args.llm and args.llm != "both" and not args.quiet:
@@ -217,7 +235,7 @@ def main():
             print(f"Ollama OK: {OLLAMA_BASE_URL} (model: {OLLAMA_MODEL})")
         else:
             print(f"Ollama unreachable: {OLLAMA_BASE_URL}")
-        return
+        return (0 if ok else 1) if args.local_only else None
 
     if args.trends:
         db = HealthDB(DB_PATH)
@@ -229,24 +247,28 @@ def main():
 
     lens = args.lens or get_todays_lens()
     if lens is None:
-        if not args.quiet:
+        if not args.quiet or args.local_only:
             print("Weekend. Use --lens to override.")
-        return
-
-    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    VAULT_DIR.mkdir(parents=True, exist_ok=True)
-
-    db = HealthDB(DB_PATH)
+        return 3 if args.local_only else None
 
     # Gemma fallback: check Ollama before starting
-    effective_llm = args.llm
-    if args.llm in ("gemma", "gemma+opus", "all"):
+    effective_llm = "gemma" if args.local_only else args.llm
+    if effective_llm in ("gemma", "gemma+opus", "all"):
         if not check_ollama_health():
+            if args.local_only:
+                print(
+                    "Ollama unreachable; --local-only forbids cloud fallback.",
+                    file=sys.stderr,
+                )
+                return 1
             fallback = {"gemma": "claude", "gemma+opus": "claude", "all": "both"}
             effective_llm = fallback[args.llm]
             if not args.quiet:
                 print(f"  Ollama unreachable, falling back to --llm {effective_llm}")
 
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    VAULT_DIR.mkdir(parents=True, exist_ok=True)
+    db = HealthDB(DB_PATH)
     llm = LLMChoice(effective_llm)
 
     if not args.quiet:
@@ -276,3 +298,8 @@ def main():
         digest_path.write_text(digest)
         if not args.quiet:
             print(f"\nDigest: {digest_path}")
+    if any(entry.get("failed_files", 0) for entry in digest_data):
+        return 1
+    if args.local_only and not digest_data:
+        return 3
+    return 0

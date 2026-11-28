@@ -84,10 +84,18 @@ with environment variables. The template defaults to `http://localhost:11434`
 and `gemma4:e4b`. For a remote Ollama installation, use its reachable URL.
 
 `OLLAMA_THINK = False` disables thinking. `OLLAMA_FALLBACK_MODEL = "gemma4:e4b"`
-enables one fallback attempt after a failed or empty primary response. Set it to
-an empty string to disable fallback; an identical primary and fallback also makes
-only one attempt. Each request retains the 4096-token output cap and uses the sum
-of `OLLAMA_TIMEOUT_CONNECT` and `OLLAMA_TIMEOUT_READ` as its urllib timeout.
+enables one fallback attempt after a failed, empty, truncated or invalid primary
+response. Both attempts request a JSON array of objects; a valid `[]` succeeds.
+Set the fallback to an empty string to disable it; an identical primary and
+fallback also makes only one attempt. Each request retains the 4096-token output
+cap and uses the sum of `OLLAMA_TIMEOUT_CONNECT` and `OLLAMA_TIMEOUT_READ` as its
+urllib timeout. Files in failed local batches remain eligible for retry, reports
+identify incomplete reviews, and the command exits nonzero.
+
+Use `--local-only` to force Ollama and prohibit Claude, Gemini and Opus calls,
+regardless of `--llm`. An unreachable Ollama exits with code 1 before opening the
+state database. This flag cannot be combined with `--security`. Without it, the
+existing cloud fallback on an unreachable Ollama remains available.
 
 Findings retain `source: "gemma"` for historical statistics and include the
 answering model in `model`. Warning logs identify failures and the model that
@@ -115,6 +123,9 @@ label; it does not yet display the model field.
 # Use only one LLM
 ./dnm-audit --llm claude
 ./dnm-audit --llm gemini
+
+# Local models only, including on weekends with an explicit lens
+./dnm-audit --local-only --lens architecture
 
 # Run in background
 ./dnm-audit --quiet &
@@ -182,6 +193,55 @@ Priority queue selects files by `(static_issues * 10 + complexity)` descending, 
 ### Customizing Prompts
 
 Edit files in `prompts/` to adjust review criteria. `system-base.md` defines the output JSON format. Each `lens-*.md` defines what to look for in that lens.
+
+## Manual runs with SwiftBar
+
+The executable plugin at `tools/swiftbar/dnm-audit.1m.sh` runs reviews on demand
+with `--llm gemma --local-only`. It uses Bash, macOS tools, `sqlite3` and the
+application's existing Python 3.12+ runtime. No virtual environment or installed
+console script is needed. Configure the repo normally, then select a plugin
+folder in SwiftBar settings and symlink the script into that folder:
+
+```bash
+DNM_AUDIT_ROOT="$HOME/Documents/DNM_Projects/daily-code-review"
+SWIFTBAR_PLUGIN_DIR="$HOME/Library/Application Support/SwiftBar/Plugins"
+mkdir -p "$SWIFTBAR_PLUGIN_DIR"
+ln -s "$DNM_AUDIT_ROOT/tools/swiftbar/dnm-audit.1m.sh" "$SWIFTBAR_PLUGIN_DIR/dnm-audit.1m.sh"
+open -a SwiftBar
+```
+
+Use your actual checkout and selected plugin folder in those variables. The
+plugin resolves symlinks to find the checkout. It offers all repositories with
+today's lens, five explicit lenses, and individual configured repositories whose
+paths exist. On weekends select an explicit lens. Start returns immediately;
+another start is refused until the detached run finishes. Stop terminates the
+owned process group. This lock covers plugin starts, not independent CLI runs.
+
+The title shows idle, running with elapsed time, or the last result. The menu
+includes the last finish time, findings count, exit code, report and log. A macOS
+notification reports completion or failure. Local-only exit codes are 0 for
+success, 1 for failure, 2 for invalid arguments and 3 for skipped work; Stop records
+143. State and the latest log live in
+`${XDG_STATE_HOME:-$HOME/.local/state}/dnm-audit/`.
+
+Optional environment variables must be available to the SwiftBar application
+process, not only your terminal shell. Restart SwiftBar after changing them:
+
+| Variable | Purpose |
+| --- | --- |
+| `DNM_AUDIT_REPO` | Override checkout discovery. |
+| `DNM_AUDIT_PYTHON` | Python executable, defaults to `python3`; Homebrew paths are included. |
+| `DNM_AUDIT_SNAPSHOT_DIR` | Explicit destination for successful-run database snapshots. |
+| `XDG_STATE_HOME` | Override the base directory for plugin state. |
+| `DNM_AUDIT_COMMAND` | Executable override for dry tests; receives the fixed local-only flags. |
+
+With a snapshot directory configured, the plugin uses SQLite `.backup`, verifies
+the copy, then publishes `state-<UTC timestamp>-<pid>.db` and keeps the latest ten
+files matching its naming pattern. Use a dedicated folder in your chosen sync
+location. It records the path in `last_snapshot`; failed or skipped reviews do
+not create snapshots. A snapshot failure makes the overall result failed and
+leaves the review's own exit code in `last_review_exit`. When the variable is
+unset, no snapshot is attempted. Plugin installation does not install a schedule.
 
 ## Scheduling
 
