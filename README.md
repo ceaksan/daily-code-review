@@ -224,8 +224,23 @@ success, 1 for failure, 2 for invalid arguments and 3 for skipped work; Stop rec
 143. State and the latest log live in
 `${XDG_STATE_HOME:-$HOME/.local/state}/dnm-audit/`.
 
-Optional environment variables must be available to the SwiftBar application
-process, not only your terminal shell. Restart SwiftBar after changing them:
+Use the plain symlink above, without a wrapper. Put optional settings in
+`${XDG_CONFIG_HOME:-$HOME/.config}/dnm-audit/swiftbar.env`; create the directory if
+needed. Every invocation reads this file, including menu actions and the detached
+worker, so settings do not depend on exports from a wrapper. For example:
+
+```text
+DNM_AUDIT_SNAPSHOT_DIR=$HOME/Sync/dnm-audit snapshots
+DNM_AUDIT_PYTHON=/opt/homebrew/bin/python3
+```
+
+Use your chosen snapshot destination. Lines must be plain `KEY=VALUE`, without
+`export` or shell quotes. Spaces and additional equals signs belong to the literal
+value. A leading `~` or `$HOME`, alone or followed by `/`, expands to the home
+directory; other substitutions and shell commands are never evaluated. Blank
+lines, comments and unrecognized keys are ignored. Only the first four variables
+below are accepted from the file. An already-set environment variable wins,
+including an empty value. A missing file preserves the default behavior.
 
 | Variable | Purpose |
 | --- | --- |
@@ -233,7 +248,7 @@ process, not only your terminal shell. Restart SwiftBar after changing them:
 | `DNM_AUDIT_PYTHON` | Python executable, defaults to `python3`; Homebrew paths are included. |
 | `DNM_AUDIT_SNAPSHOT_DIR` | Explicit destination for successful-run database snapshots. |
 | `XDG_STATE_HOME` | Override the base directory for plugin state. |
-| `DNM_AUDIT_COMMAND` | Executable override for dry tests; receives the fixed local-only flags. |
+| `DNM_AUDIT_COMMAND` | Environment-only executable override for dry tests; receives the fixed local-only flags. |
 
 With a snapshot directory configured, the plugin uses SQLite `.backup`, verifies
 the copy, then publishes `state-<UTC timestamp>-<pid>.db` and keeps the latest ten

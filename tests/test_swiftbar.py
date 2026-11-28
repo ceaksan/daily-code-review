@@ -1,5 +1,6 @@
 import json
 import os
+import shlex
 import shutil
 import sqlite3
 import subprocess
@@ -72,6 +73,7 @@ def plugin_env(tmp_path):
         "DNM_AUDIT_COMMAND": str(fake),
         "DNM_AUDIT_PYTHON": sys.executable,
         "XDG_STATE_HOME": str(tmp_path / "state"),
+        "XDG_CONFIG_HOME": str(tmp_path / "config"),
         "FAKE_ROOT": str(tmp_path),
         "NOTIFY_LOG": str(tmp_path / "notifications"),
         "OPEN_LOG": str(tmp_path / "opened"),
@@ -273,3 +275,114 @@ def test_failed_or_skipped_run_does_not_snapshot(plugin_env, tmp_path, exit_code
     assert (state(plugin_env) / "last_exit").read_text().strip() == str(exit_code)
     assert not directory.exists()
     assert not (state(plugin_env) / "last_snapshot").exists()
+
+
+def write_env_file(env, content):
+    path = Path(env["XDG_CONFIG_HOME"]) / "dnm-audit/swiftbar.env"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content)
+
+
+def test_menu_action_uses_env_file_snapshot(plugin_env, tmp_path):
+    destination = tmp_path / "file configured snapshots"
+    write_env_file(plugin_env, f"DNM_AUDIT_SNAPSHOT_DIR={destination}\n")
+    with sqlite3.connect(Path(plugin_env["DNM_AUDIT_REPO"]) / "state.db") as db:
+        db.execute("CREATE TABLE evidence (value TEXT)")
+        db.execute("INSERT INTO evidence VALUES ('env file snapshot')")
+    menu = call(plugin_env).stdout
+    action = next(
+        line for line in menu.splitlines() if line.startswith("--architecture |")
+    )
+    attributes = dict(
+        token.split("=", 1) for token in shlex.split(action.split(" | ", 1)[1])
+    )
+    assert "DNM_AUDIT_SNAPSHOT_DIR" not in plugin_env
+    assert (
+        call(
+            plugin_env,
+            *(attributes[f"param{i}"] for i in range(1, 4)),
+            plugin=Path(attributes["bash"]),
+        ).returncode
+        == 0
+    )
+    finished(plugin_env)
+    assert (state(plugin_env) / "last_exit").read_text().strip() == "0"
+    assert len(list(destination.glob("state-*.db"))) == 1
+    snapshot = Path((state(plugin_env) / "last_snapshot").read_text().strip())
+    assert snapshot.parent == destination
+    with sqlite3.connect(snapshot) as copy:
+        assert (
+            copy.execute("SELECT value FROM evidence").fetchone()[0]
+            == "env file snapshot"
+        )
+
+
+@pytest.mark.parametrize("empty_override", [False, True])
+def test_env_file_preserves_environment(plugin_env, tmp_path, empty_override):
+    destination = tmp_path / "environment snapshots"
+    plugin_env["DNM_AUDIT_SNAPSHOT_DIR"] = "" if empty_override else str(destination)
+    write_env_file(
+        plugin_env,
+        "\n".join(
+            f"{key}={tmp_path / 'must not be used'}"
+            for key in (
+                "DNM_AUDIT_REPO",
+                "DNM_AUDIT_PYTHON",
+                "DNM_AUDIT_SNAPSHOT_DIR",
+                "XDG_STATE_HOME",
+            )
+        ),
+    )
+    with sqlite3.connect(Path(plugin_env["DNM_AUDIT_REPO"]) / "state.db") as db:
+        db.execute("CREATE TABLE evidence (value TEXT)")
+    assert "--example repo" in call(plugin_env).stdout
+    assert call(plugin_env, "start").returncode == 0
+    finished(plugin_env)
+    assert (state(plugin_env) / "last_exit").read_text().strip() == "0"
+    assert not (tmp_path / "must not be used").exists()
+    assert destination.exists() is not empty_override
+
+
+@pytest.mark.parametrize("prefix", ["~", "$HOME"])
+def test_env_file_loads_all_settings_and_expands_home(plugin_env, tmp_path, prefix):
+    relative = os.path.relpath(tmp_path, plugin_env["HOME"])
+    destination = tmp_path / "expanded snapshots"
+    write_env_file(
+        plugin_env,
+        f"DNM_AUDIT_REPO={plugin_env['DNM_AUDIT_REPO']}\n"
+        f"DNM_AUDIT_PYTHON={plugin_env['DNM_AUDIT_PYTHON']}\n"
+        f"DNM_AUDIT_SNAPSHOT_DIR={prefix}/{relative}/expanded snapshots\n"
+        f"XDG_STATE_HOME={prefix}/{relative}/state",
+    )
+    with sqlite3.connect(Path(plugin_env["DNM_AUDIT_REPO"]) / "state.db") as db:
+        db.execute("CREATE TABLE evidence (value TEXT)")
+    invocation_env = plugin_env.copy()
+    for key in ("DNM_AUDIT_REPO", "DNM_AUDIT_PYTHON", "XDG_STATE_HOME"):
+        invocation_env.pop(key)
+    assert "--example repo" in call(invocation_env).stdout
+    invocation_env["FAKE_HOLD"] = "1"
+    assert call(invocation_env, "start").returncode == 0
+    wait_for(lambda: (tmp_path / "child-ready").exists())
+    assert "running" in call(invocation_env).stdout
+    (tmp_path / "release").touch()
+    finished(plugin_env)
+    assert (state(plugin_env) / "last_exit").read_text().strip() == "0"
+    assert len(list(destination.glob("state-*.db"))) == 1
+    assert "No owned review" in call(invocation_env, "stop").stdout
+
+
+def test_env_file_does_not_execute_shell(plugin_env, tmp_path):
+    unknown_marker = tmp_path / "pwned"
+    allowed_marker = tmp_path / "pwned-allowed"
+    write_env_file(
+        plugin_env,
+        f"X=$(touch {unknown_marker})\n"
+        f"DNM_AUDIT_SNAPSHOT_DIR=$(touch {allowed_marker})\n"
+        "export XDG_STATE_HOME=/must-not-be-used\n"
+        "DNM_AUDIT_COMMAND=/must-not-be-used\n"
+        "# comment\n",
+    )
+    assert call(plugin_env).returncode == 0
+    assert "No owned review" in call(plugin_env, "stop").stdout
+    assert not unknown_marker.exists()
+    assert not allowed_marker.exists()

@@ -9,6 +9,26 @@ umask 077
 export PATH="/opt/homebrew/bin:/usr/local/bin:${PATH:-/usr/bin:/bin}"
 export LC_ALL=C
 
+env_file=${XDG_CONFIG_HOME:-$HOME/.config}/dnm-audit/swiftbar.env
+if [ -f "$env_file" ]; then
+    while IFS= read -r line || [ -n "$line" ]; do
+        case "$line" in
+            DNM_AUDIT_REPO=*|DNM_AUDIT_PYTHON=*|DNM_AUDIT_SNAPSHOT_DIR=*|XDG_STATE_HOME=*)
+                key=${line%%=*}
+                value=${line#*=}
+                ;;
+            *) continue ;;
+        esac
+        if printenv "$key" >/dev/null; then continue; fi
+        case "$value" in
+            '~'|'$HOME') value=$HOME ;;
+            '~/'*) value=$HOME/${value:2} ;;
+            '$HOME/'*) value=$HOME/${value:6} ;;
+        esac
+        export "$key=$value"
+    done < "$env_file"
+fi
+
 plugin=${BASH_SOURCE[0]}
 while [ -L "$plugin" ]; do
     directory=$(cd -P "$(dirname "$plugin")" && pwd) || exit 1
