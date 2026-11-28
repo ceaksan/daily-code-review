@@ -100,8 +100,15 @@ action() {
     printf '\n'
 }
 
+snapshot_cleanup() {
+    local workspace=$1
+    rm -f "$workspace/state.db" "$workspace/state.db-wal" \
+        "$workspace/state.db-shm" "$workspace/state.db-journal" || return 1
+    rmdir "$workspace"
+}
+
 snapshot() {
-    local directory db stamp temporary destination quoted count
+    local directory db stamp workspace temporary destination quoted count file name
     directory=${DNM_AUDIT_SNAPSHOT_DIR:-}
     [ -n "$directory" ] || return 0
     db=$(config_field db) || return 1
@@ -110,19 +117,47 @@ snapshot() {
     directory=$(cd "$directory" && pwd) || return 1
     stamp=$(date -u '+%Y%m%dT%H%M%S')
     destination=$directory/state-$stamp-$$.db
-    temporary=$directory/.state-$stamp-$$.tmp
+    workspace=$(mktemp -d "$state/snapshot.XXXXXX") || return 1
+    temporary=$workspace/state.db
     quoted=$(quote "$temporary")
     if ! sqlite3 "$db" '.timeout 5000' ".backup $quoted"; then
-        rm -f "$temporary"
+        snapshot_cleanup "$workspace"
+        return 1
+    fi
+    if [ "$(sqlite3 "$temporary" 'PRAGMA journal_mode=DELETE;')" != delete ]; then
+        snapshot_cleanup "$workspace"
         return 1
     fi
     if [ "$(sqlite3 "$temporary" 'PRAGMA quick_check;')" != ok ]; then
-        rm -f "$temporary"
+        snapshot_cleanup "$workspace"
         return 1
     fi
-    mv "$temporary" "$destination" || return 1
+    if ! "$python" -B - "$temporary" "$destination" <<'PY'
+import errno
+import os
+import sys
+try:
+    os.replace(sys.argv[1], sys.argv[2])
+except OSError as exc:
+    if exc.errno == errno.EXDEV:
+        print("Snapshot state and destination must be on the same filesystem for atomic publication.", file=sys.stderr)
+    else:
+        print(f"Snapshot publication failed: {exc}", file=sys.stderr)
+    sys.exit(1)
+PY
+    then
+        snapshot_cleanup "$workspace"
+        return 1
+    fi
+    snapshot_cleanup "$workspace" || return 1
     write_state last_snapshot "$destination" || return 1
-    set -- "$directory"/state-????????T??????-*.db
+    set --
+    for file in "$directory"/state-*.db; do
+        name=${file##*/}
+        if [[ $name =~ ^state-[0-9]{8}T[0-9]{6}-[0-9]+[.]db$ ]] && [ -f "$file" ] && [ ! -L "$file" ]; then
+            set -- "$@" "$file"
+        fi
+    done
     count=$#
     while [ "$count" -gt 10 ]; do
         rm -f "$1" || return 1

@@ -36,6 +36,7 @@ def budget_case(tmp_path, monkeypatch):
         ],
     )
     monkeypatch.setattr(reviewer, "GEMMA_MAX_CHARS_PER_BATCH", 8)
+    monkeypatch.setattr(reviewer, "GEMMA_MAX_CHARS_SOLO", 8)
     monkeypatch.setattr(reviewer, "MAX_FILES_PER_BATCH", 5)
     monkeypatch.setattr(reviewer, "OLLAMA_MODEL", "primary")
     monkeypatch.setattr(reviewer, "OLLAMA_FALLBACK_MODEL", "fallback")

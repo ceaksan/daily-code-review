@@ -7,7 +7,7 @@ import re
 import subprocess
 import time
 import urllib.request
-from collections import defaultdict
+from collections import defaultdict, deque
 from pathlib import Path
 
 from dnm_audit import config
@@ -36,6 +36,7 @@ LLM_TIMEOUT = 300
 DEFAULT_GROUP_DEPTH = 2
 OLLAMA_FALLBACK_MODEL = getattr(config, "OLLAMA_FALLBACK_MODEL", "gemma4:e4b")
 OLLAMA_THINK = getattr(config, "OLLAMA_THINK", False)
+GEMMA_MAX_CHARS_SOLO = getattr(config, "GEMMA_MAX_CHARS_SOLO", 200_000)
 
 
 class LLMChoice:
@@ -469,6 +470,7 @@ def review_batch(
     failed_files: set[str] | None = None,
     deferred_files: set[str] | None = None,
     oversized_files: dict[str, int] | None = None,
+    solo_files: set[str] | None = None,
 ) -> list[dict]:
     """Main entry point: review a batch of files with selected LLMs."""
     if failed_files is None:
@@ -483,15 +485,20 @@ def review_batch(
         oversized_files = {}
     else:
         oversized_files.clear()
+    if solo_files is None:
+        solo_files = set()
+    else:
+        solo_files.clear()
     full_lens = _load_prompts(lens)
     arch_doc = _load_architecture(repo_config)
     repo_path = Path(repo_config["path"])
-    batched = _build_batches(candidates)
+    batched = deque((batch, False) for batch in _build_batches(candidates))
 
     all_findings: list[dict] = []
     escalation_results: list[dict] = []
 
-    for batch in batched:
+    while batched:
+        batch, is_solo = batched.popleft()
         file_paths = [f["path"] for f in batch]
 
         static_summary = "\n".join(
@@ -499,7 +506,7 @@ def review_batch(
         )
 
         # Claude review
-        if llm.use_claude:
+        if llm.use_claude and not is_solo:
             contents = read_file_contents(repo_path, file_paths)
             if contents:
                 prompt = build_prompt(full_lens, arch_doc, contents, static_summary)
@@ -507,7 +514,7 @@ def review_batch(
                 all_findings.extend(parse_findings(raw))
 
         # Gemini review
-        if llm.use_gemini:
+        if llm.use_gemini and not is_solo:
             contents = read_file_contents(repo_path, file_paths)
             if contents:
                 prompt = build_prompt(full_lens, arch_doc, contents, static_summary)
@@ -519,18 +526,27 @@ def review_batch(
 
         # Gemma review (via Ollama)
         if llm.use_gemma and repo_config.get("gemma_enabled", False):
+            batch_oversized: dict[str, int] = {}
             contents = read_file_contents(
                 repo_path,
                 file_paths,
-                budget=GEMMA_MAX_CHARS_PER_BATCH,
+                budget=GEMMA_MAX_CHARS_SOLO if is_solo else GEMMA_MAX_CHARS_PER_BATCH,
                 deferred_files=deferred_files,
-                oversized_files=oversized_files,
+                oversized_files=batch_oversized,
             )
+            for candidate in batch:
+                path = candidate["path"]
+                if path in batch_oversized:
+                    size = batch_oversized[path]
+                    if not is_solo and size <= GEMMA_MAX_CHARS_SOLO:
+                        batched.append(([candidate], True))
+                    else:
+                        oversized_files[path] = size
             failed_files.update(
                 set(file_paths)
                 - contents.keys()
                 - deferred_files
-                - oversized_files.keys()
+                - batch_oversized.keys()
             )
             if contents:
                 prompt = build_gemma_prompt(
@@ -541,6 +557,8 @@ def review_batch(
                 if not raw:
                     failed_files.update(contents)
                 if raw:
+                    if is_solo:
+                        solo_files.update(contents)
                     findings = parse_findings(raw)
                     for f in findings:
                         f["source"] = "gemma"

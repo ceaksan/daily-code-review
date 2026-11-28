@@ -212,6 +212,7 @@ def test_only_successful_batch_is_marked(audit_case, monkeypatch):
 
 def test_unread_files_are_not_marked(audit_case, monkeypatch):
     monkeypatch.setattr(reviewer, "GEMMA_MAX_CHARS_PER_BATCH", 1)
+    monkeypatch.setattr(reviewer, "GEMMA_MAX_CHARS_SOLO", 1)
     db = HealthDB(cli.DB_PATH)
     with patch("urllib.request.urlopen") as send:
         entry = cli.run_repo_audit(

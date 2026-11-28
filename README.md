@@ -94,10 +94,18 @@ identify incomplete reviews, and the command exits nonzero.
 
 Files that do not fit the remaining source budget are deferred while later files
 that fit are still included. Deferred files remain eligible and do not make the
-run fail. A file larger than the entire batch budget is reported separately by
-name and character count as oversized. It is never truncated or marked reviewed;
-it stays eligible, so it can consume a selection slot again until its size or the
-budget changes. Reports and CLI output disclose both types of omitted coverage.
+run fail. Files larger than `GEMMA_MAX_CHARS_PER_BATCH` are reviewed individually
+after all normal batches when they fit `GEMMA_MAX_CHARS_SOLO`, default 200,000.
+Older config files automatically use that default. Both budgets count source
+characters only; architecture, lens, static context and other prompt text are
+additional. These limits do not guarantee a token count or total context fit.
+
+Successful solo reviews are identified by path in CLI output and repository
+reports. They use the same schema and fallback; failed solo calls leave the file
+eligible and make the run fail. Remaining-budget deferrals stay deferred. Files
+larger than the solo limit are reported by name and character count as oversized,
+never truncated or marked reviewed. They stay eligible and can consume a future
+selection slot. Reports and CLI output disclose omitted coverage.
 
 Use `--local-only` to force Ollama and prohibit Claude, Gemini and Opus calls,
 regardless of `--llm`. An unreachable Ollama exits with code 1 before opening the

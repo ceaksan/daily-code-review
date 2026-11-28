@@ -394,13 +394,11 @@ def test_env_file_does_not_execute_shell(plugin_env, tmp_path):
     assert not allowed_marker.exists()
 
 
-@pytest.mark.parametrize("include_oversized", [False, True])
-def test_real_cli_budget_outcomes_snapshot_and_menu(
-    plugin_env, tmp_path, include_oversized
-):
+@pytest.mark.parametrize("large_file", [None, "oversized", "solo"])
+def test_real_cli_budget_outcomes_snapshot_and_menu(plugin_env, tmp_path, large_file):
     repo = Path(plugin_env["DNM_AUDIT_REPO"])
     sizes = {"first.py": 6, "middle.py": 5, "last.py": 2}
-    if include_oversized:
+    if large_file:
         sizes["oversized.py"] = 11
     for name, size in sizes.items():
         (repo / name).write_text("x" * size)
@@ -415,7 +413,7 @@ def test_real_cli_budget_outcomes_snapshot_and_menu(
         "def response(*args, **kwargs):\n"
         '    result = io.BytesIO(b\'{"response": "[]", "done_reason": "stop"}\')\n'
         "    result.status = 200\n    return result\n"
-        "with patch.multiple(cli, REPOS=[{'name': 'example repo', 'path': repo, 'gemma_enabled': True}], DB_PATH=repo/'state.db', VAULT_DIR=repo/'reports', scan_repo=lambda _: files), patch.multiple(reviewer, GEMMA_MAX_CHARS_PER_BATCH=8, MAX_FILES_PER_BATCH=5), patch('urllib.request.urlopen', side_effect=response):\n"
+        f"with patch.multiple(cli, REPOS=[{{'name': 'example repo', 'path': repo, 'gemma_enabled': True}}], DB_PATH=repo/'state.db', VAULT_DIR=repo/'reports', scan_repo=lambda _: files), patch.multiple(reviewer, GEMMA_MAX_CHARS_PER_BATCH=8, GEMMA_MAX_CHARS_SOLO={12 if large_file == 'solo' else 8}, MAX_FILES_PER_BATCH=5), patch('urllib.request.urlopen', side_effect=response):\n"
         "    sys.exit(cli.main())\n"
     )
     runner.chmod(0o755)
@@ -431,12 +429,132 @@ def test_real_cli_budget_outcomes_snapshot_and_menu(
         rows = dict(copy.execute("SELECT path, last_llm_date FROM file_health"))
         assert rows["last.py"] is not None
         assert rows["middle.py"] is None
-        if include_oversized:
+        if large_file == "oversized":
             assert rows["oversized.py"] is None
+        elif large_file == "solo":
+            assert rows["oversized.py"] is not None
+            assert "Reviewed solo: oversized.py" in (current / "last.log").read_text()
     menu = call(plugin_env).stdout
     assert "Deferred: 1\n" in menu
-    assert f"Oversized: {int(include_oversized)}\n" in menu
+    assert f"Oversized: {int(large_file == 'oversized')}\n" in menu
     assert (current / "last_deferred").read_text().strip() == "1"
     assert (current / "last_oversized").read_text().strip() == str(
-        int(include_oversized)
+        int(large_file == "oversized")
     )
+
+
+def test_published_snapshot_uses_delete_journal(plugin_env, tmp_path):
+    directory = tmp_path / "single-file snapshots"
+    directory.mkdir()
+    (directory / "unrelated.txt").write_text("keep")
+    plugin_env["DNM_AUDIT_SNAPSHOT_DIR"] = str(directory)
+    db_path = Path(plugin_env["DNM_AUDIT_REPO"]) / "state.db"
+    with sqlite3.connect(db_path) as db:
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute("CREATE TABLE evidence (value TEXT)")
+        db.execute("INSERT INTO evidence VALUES ('journal fixture')")
+        db.commit()
+        assert call(plugin_env, "start").returncode == 0
+        finished(plugin_env)
+        assert (state(plugin_env) / "last_exit").read_text().strip() == "0"
+        snapshot = Path((state(plugin_env) / "last_snapshot").read_text().strip())
+        with sqlite3.connect(snapshot) as copy:
+            assert copy.execute("PRAGMA journal_mode").fetchone()[0] == "delete"
+            assert (
+                copy.execute("SELECT value FROM evidence").fetchone()[0]
+                == "journal fixture"
+            )
+            assert copy.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+            assert {p.name for p in directory.iterdir()} == {
+                "unrelated.txt",
+                snapshot.name,
+            }
+        assert {p.name for p in directory.iterdir()} == {"unrelated.txt", snapshot.name}
+        assert db.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+    assert not list(state(plugin_env).glob("snapshot.*"))
+
+
+def snapshot_source(plugin_env):
+    path = Path(plugin_env["DNM_AUDIT_REPO"]) / "state.db"
+    with sqlite3.connect(path) as db:
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute("CREATE TABLE evidence (value TEXT)")
+        db.execute("INSERT INTO evidence VALUES ('failure fixture')")
+
+
+@pytest.mark.parametrize("phase", ["backup", "convert", "verify", "publish"])
+def test_snapshot_failure_leaves_no_new_files(plugin_env, tmp_path, phase):
+    directory = tmp_path / "synced snapshots"
+    directory.mkdir()
+    before = {"unrelated.db": b"keep", "state-20000101T000000-1.db": b"old snapshot"}
+    for name, content in before.items():
+        (directory / name).write_bytes(content)
+    plugin_env["DNM_AUDIT_SNAPSHOT_DIR"] = str(directory)
+    snapshot_source(plugin_env)
+    current = state(plugin_env)
+    current.mkdir(parents=True)
+    previous = directory / "state-20000101T000000-1.db"
+    (current / "last_snapshot").write_text(str(previous))
+    plugin_env["FAKE_SNAPSHOT_PHASE"] = phase
+    sqlite_shim = tmp_path / "bin/sqlite3"
+    sqlite_shim.write_text(
+        f"#!{sys.executable}\nimport os, shlex, subprocess, sys\nfrom pathlib import Path\n"
+        f"real = {shutil.which('sqlite3')!r}\n"
+        "args = sys.argv[1:]\nphase = os.environ['FAKE_SNAPSHOT_PHASE']\n"
+        "matched = (phase == 'backup' and args[-1].startswith('.backup ')) or (phase == 'convert' and args[-1] == 'PRAGMA journal_mode=DELETE;') or (phase == 'verify' and args[-1] == 'PRAGMA quick_check;')\n"
+        "if matched:\n"
+        "    subprocess.run([real, *args], capture_output=True, check=True)\n"
+        "    target = shlex.split(args[-1])[1] if phase == 'backup' else args[0]\n"
+        "    for suffix in ('-wal', '-shm', '-journal'):\n"
+        "        Path(target + suffix).write_text('injected side file')\n"
+        "    print('injected failure')\n    sys.exit(9)\n"
+        "os.execv(real, [real, *args])\n"
+    )
+    sqlite_shim.chmod(0o755)
+    if phase == "publish":
+        python_shim = tmp_path / "snapshot-python"
+        python_shim.write_text(
+            f"#!{sys.executable}\nimport errno, os, sys\n"
+            "code = sys.stdin.read()\nsys.argv = sys.argv[2:]\n"
+            "if 'os.replace(' in code:\n"
+            "    def cross_device(*args):\n        raise OSError(errno.EXDEV, 'injected cross-device rename')\n"
+            "    os.replace = cross_device\n"
+            "exec(compile(code, '<stdin>', 'exec'), {'__name__': '__main__'})\n"
+        )
+        python_shim.chmod(0o755)
+        plugin_env["DNM_AUDIT_PYTHON"] = str(python_shim)
+    assert call(plugin_env, "start").returncode == 0
+    finished(plugin_env)
+    assert (current / "last_exit").read_text().strip() == "1"
+    assert (current / "last_review_exit").read_text().strip() == "0"
+    assert {p.name: p.read_bytes() for p in directory.iterdir()} == before
+    assert (current / "last_snapshot").read_text().strip() == str(previous)
+    assert not list(current.glob("snapshot.*"))
+    if phase == "publish":
+        assert "same filesystem" in (current / "last.log").read_text()
+
+
+def test_snapshot_retention_preserves_unowned_names(plugin_env, tmp_path):
+    directory = tmp_path / "retained snapshots"
+    directory.mkdir()
+    for day in range(1, 13):
+        (directory / f"state-200001{day:02d}T000000-1.db").write_text("old snapshot")
+    unrelated = {
+        "unrelated.db",
+        "state-notadateTnotime-user.db",
+        "state-20000101T000000-not-a-pid.db",
+    }
+    for name in unrelated:
+        (directory / name).write_text("keep")
+    plugin_env["DNM_AUDIT_SNAPSHOT_DIR"] = str(directory)
+    snapshot_source(plugin_env)
+    assert call(plugin_env, "start").returncode == 0
+    finished(plugin_env)
+    snapshot = Path((state(plugin_env) / "last_snapshot").read_text().strip())
+    expected = (
+        unrelated
+        | {snapshot.name}
+        | {f"state-200001{day:02d}T000000-1.db" for day in range(4, 13)}
+    )
+    assert {p.name for p in directory.iterdir()} == expected
+    assert all((directory / name).read_text() == "keep" for name in unrelated)

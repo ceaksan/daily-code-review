@@ -98,6 +98,7 @@ def run_repo_audit(
     failed_files: set[str] = set()
     deferred_files: set[str] = set()
     oversized_files: dict[str, int] = {}
+    solo_files: set[str] = set()
     all_findings = review_batch(
         repo_config=repo_config,
         candidates=candidates,
@@ -108,6 +109,7 @@ def run_repo_audit(
         failed_files=failed_files,
         deferred_files=deferred_files,
         oversized_files=oversized_files,
+        solo_files=solo_files,
     )
 
     unreviewed = failed_files | deferred_files | oversized_files.keys()
@@ -128,19 +130,21 @@ def run_repo_audit(
         files_reviewed=len(reviewed),
         files_total=stats["total_files"],
     )
-    warnings = []
+    notes = []
     if failed_files:
-        warnings.append(
+        notes.append(
             f"Incomplete review: {len(failed_files)} files remain eligible for retry."
         )
     if deferred_files:
-        warnings.append(f"{len(deferred_files)} files deferred (read budget)")
+        notes.append(f"{len(deferred_files)} files deferred (read budget)")
     for path, size in sorted(oversized_files.items()):
-        warnings.append(f"Oversized: {path} ({size} chars; exceeds read budget)")
-    if warnings:
-        report = "\n".join(f"> {warning}" for warning in warnings) + f"\n\n{report}"
-    for warning in warnings:
-        print(f"{name}: {warning}", file=sys.stderr)
+        notes.append(f"Oversized: {path} ({size} chars; exceeds read budget)")
+    for path in sorted(solo_files):
+        notes.append(f"Reviewed solo: {path}")
+    if notes:
+        report = "\n".join(f"> {note}" for note in notes) + f"\n\n{report}"
+    for note in notes:
+        print(f"{name}: {note}", file=sys.stderr)
 
     report_dir = VAULT_DIR / date_str
     report_dir.mkdir(parents=True, exist_ok=True)
@@ -168,6 +172,7 @@ def run_repo_audit(
         "failed_files": len(failed_files),
         "deferred_files": len(deferred_files),
         "oversized_files": len(oversized_files),
+        "solo_files": len(solo_files),
         "escalations": escalation_count,
         "escalations_confirmed": confirmed,
     }
